@@ -5,6 +5,9 @@ import os
 from dotenv import load_dotenv 
 import aiosqlite
 from aiosqlite import IntegrityError
+import datetime
+from dateutil import parser
+
 
 from aiogram.client.default import DefaultBotProperties 
 from aiogram import Bot, Dispatcher, types, F
@@ -17,6 +20,7 @@ load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 DATABASE_NAME = "registred_users.sql"
+CHANNEL_USERNAME = "@zoomerclubmsk"
 
 logging.basicConfig(level=logging.INFO)
 
@@ -90,6 +94,26 @@ async def cmd_cancel(message: types.Message, state: FSMContext):
 async def show_events_for_registration(message_or_callback: types.Message | types.CallbackQuery, state: FSMContext):
     message = message_or_callback.message if isinstance(message_or_callback, types.CallbackQuery) else message_or_callback
     
+    if not await is_user_subscribed(message.from_user.id):
+        subscribe_button = types.InlineKeyboardButton(
+            text="📢 Подписаться на канал", 
+            url=f"https://t.me/{CHANNEL_USERNAME.replace('@', '')}"
+        )
+        check_button = types.InlineKeyboardButton(
+            text="✅ Я подписался", 
+            callback_data="check_subscription"
+        )
+        
+        keyboard = types.InlineKeyboardMarkup(inline_keyboard=[[subscribe_button], [check_button]])
+        
+        await message.answer(
+            "📢 <b>Для регистрации на мероприятия необходимо подписаться на наш канал!</b>\n\n"
+            f"Подпишитесь на канал: {CHANNEL_USERNAME}\n"
+            "После подписки нажмите кнопку <b>«Я подписался»</b>",
+            reply_markup=keyboard
+        )
+        return
+    
     async with aiosqlite.connect(DATABASE_NAME) as conn:
         async with conn.execute("SELECT id, title, date FROM events WHERE is_active = 1 ORDER BY date") as cursor:
             events = await cursor.fetchall()
@@ -101,31 +125,77 @@ async def show_events_for_registration(message_or_callback: types.Message | type
     keyboard_buttons = []
     for row in events:
         event_id, event_title, event_date = row
-        keyboard_buttons.append(types.InlineKeyboardButton(text=f"{event_title}, Дата: {event_date}", callback_data=f"reg_event_{event_id}"))
+        if await is_registration_open(event_id):
+            keyboard_buttons.append(types.InlineKeyboardButton(text=f"{event_title}, Дата: {event_date}", callback_data=f"reg_event_{event_id}"))
     
-    
+    if not keyboard_buttons:
+        await message.answer("На данный момент все мероприятия уже начались или регистрация закрыта.")
+        return
+        
     inline_kb = types.InlineKeyboardMarkup(inline_keyboard=[[b] for b in keyboard_buttons])
     
     await message.answer("Выберите мероприятие для регистрации:", reply_markup=inline_kb)
     await state.set_state(Registration.event_id)
 
+@dp.callback_query(F.data == "check_subscription")
+async def check_subscription(callback: types.CallbackQuery, state: FSMContext):
+    await callback.answer()
+    
+    if await is_user_subscribed(callback.from_user.id):
+        await callback.message.edit_text("✅ <b>Отлично! Вы подписаны на канал.</b>")
+        await show_events_for_registration(callback, state)
+    else:
+        subscribe_button = types.InlineKeyboardButton(
+            text="📢 Подписаться на канал", 
+            url=f"https://t.me/{CHANNEL_USERNAME.replace('@', '')}"
+        )
+        check_button = types.InlineKeyboardButton(
+            text="✅ Я подписался", 
+            callback_data="check_subscription"
+        )
+        
+        keyboard = types.InlineKeyboardMarkup(inline_keyboard=[[subscribe_button], [check_button]])
+        
+        await callback.message.edit_text(
+            "❌ <b>Вы еще не подписаны на канал!</b>\n\n"
+            f"Подпишитесь на канал: {CHANNEL_USERNAME}\n"
+            "После подписки нажмите кнопку <b>«Я подписался»</b>",
+            reply_markup=keyboard
+        )
 
 @dp.callback_query(F.data.startswith("reg_event_"))
 async def process_event(callback: types.CallbackQuery, state: FSMContext):
+    if not await is_user_subscribed(callback.from_user.id):
+        subscribe_button = types.InlineKeyboardButton(
+            text="📢 Подписаться на канал", 
+            url=f"https://t.me/{CHANNEL_USERNAME.replace('@', '')}"
+        )
+        check_button = types.InlineKeyboardButton(
+            text="✅ Я подписался", 
+            callback_data="check_subscription"
+        )
+        
+        keyboard = types.InlineKeyboardMarkup(inline_keyboard=[[subscribe_button], [check_button]])
+        
+        await callback.message.edit_text(
+            "❌ <b>Для регистрации на мероприятия необходимо подписаться на наш канал!</b>\n\n"
+            f"Подпишитесь на канал: {CHANNEL_USERNAME}\n"
+            "После подписки нажмите кнопку <b>«Я подписался»</b>",
+            reply_markup=keyboard
+        )
+        return
+        
     event_id = int(callback.data.split("_")[-1])
-    await callback.answer() # Ответ на callback перед edit_text
+    await callback.answer()
 
     if await is_user_reg_on_event(callback.from_user.id, event_id):
         await callback.message.edit_text("Вы <b>уже зарегистрировались</b> на это мероприятие.")
         await state.clear() 
         await show_events_for_registration(callback.message, state)
         return
-    # cancel_button = types.InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_registration")
-    # cancel_kb = types.InlineKeyboardMarkup(inline_keyboard=[[cancel_button]])
 
     await state.update_data(selected_event_id=event_id)
     await state.set_state(Registration.name)
-    # await callback.message.edit_text("Вы выбрали мероприятие. Как вас зовут?", reply_markup=cancel_kb)
     await callback.message.edit_text("Как вас зовут?")
 
 
@@ -206,12 +276,13 @@ async def process_phone(message: types.Message, state: FSMContext):
         VALUES(?, ?, ?, ?, ?)
         """
         async with aiosqlite.connect(DATABASE_NAME) as conn: 
-            cursor = await conn.execute("SELECT title, date FROM events WHERE id = ?", (selected_event_id,))
+            cursor = await conn.execute("SELECT title, description, date FROM events WHERE id = ?", (selected_event_id,))
             event_row = await cursor.fetchone()
             
             if event_row:
                 event_title = event_row[0] 
-                event_date = event_row[1]
+                event_description = event_row[1] 
+                event_date = event_row[2]
             await conn.execute(sql_query, (
                 message.from_user.id,
                 user_data["user_name"],
@@ -224,6 +295,7 @@ async def process_phone(message: types.Message, state: FSMContext):
         final_message = (
                 f"<b>✅ Вы успешно зарегистрировались на мероприятие '{event_title}'!</b>\n"
                 f"Ждём вас в гости <b>{event_date}.</b>\n\n"
+                f"Описание: {event_description}\n\n"
                 f"Данные регистрации:\n"
                 f"Имя: {user_data['user_name']}\n"
                 f"Возраст: {user_data['user_age']} лет\n"
@@ -231,12 +303,12 @@ async def process_phone(message: types.Message, state: FSMContext):
                 f"✅ Покажите это сообщение на входе, чтобы попасть на мероприятие."
             )
         await message.answer(final_message)
-        registration_successful = True # Успешная регистрация
+        registration_successful = True
         
     except IntegrityError:
          logging.warning(f"Повторная регистрация на мероприятие {selected_event_id} пользователя: {message.from_user.id}")
          await message.answer("Вы <b>уже зарегистрированы</b> на это мероприятие. Спасибо.")
-         registration_successful = True # Считаем завершенным
+         registration_successful = True
          
     except Exception as e:
          logging.error(f"❌ Ошибка вставки данных в БД: {e}")
@@ -270,23 +342,72 @@ async def process_event_description(message: types.Message, state: FSMContext):
 
 @dp.message(EventCreation.date, F.text)
 async def process_event_date(message: types.Message, state: FSMContext):
+    date_input = message.text.strip()
+    
+    if not re.match(r'^\d{1,2}\.\d{1,2}\.\d{4} \d{1,2}:\d{2}$', date_input):
+        await message.answer(
+            "❌ Неверный формат даты!\n\n"
+            "Используйте: <code>ДД.ММ.ГГГГ ЧЧ:ММ</code>\n"
+            "Например: <code>15.12.2025 19:00</code>"
+        )
+        return
+    
+    try:
+        date_part, time_part = date_input.split()
+        day, month, year = map(int, date_part.split('.'))
+        hour, minute = map(int, time_part.split(':'))
+        
+        if (day < 1 or day > 31 or 
+            month < 1 or month > 12 or 
+            year < 2024 or 
+            hour < 0 or hour > 23 or 
+            minute < 0 or minute > 59):
+            await message.answer(
+                "❌ Неверная дата или время!\n\n"
+                "Проверьте:\n"
+                "• День: 1-31\n"
+                "• Месяц: 1-12\n" 
+                "• Год: 2024+\n"
+                "• Часы: 0-23\n"
+                "• Минуты: 0-59\n\n"
+                "Пример: <code>15.12.2025 19:00</code>"
+            )
+            return
+            
+    except ValueError:
+        await message.answer(
+            "❌ Ошибка в формате!\n\n"
+            "Используйте: <code>ДД.ММ.ГГГГ ЧЧ:ММ</code>\n"
+            "Например: <code>15.12.2025 19:00</code>"
+        )
+        return
+    
     data = await state.get_data()
     title = data["event_title"]
     description = data["event_description"]
-    date = message.text.strip()
+    date = date_input
     
     try:
         async with aiosqlite.connect(DATABASE_NAME) as conn:
             await conn.execute(
-                "INSERT INTO events (title, description, date, is_active) VALUES (?, ?, ?, 0)",
+                "INSERT INTO events (title, description, date, is_active) VALUES (?, ?, ?, 1)",  # is_active = 1
                 (title, description, date)
-                )
+            )
             await conn.commit()
+            
+            cursor = await conn.execute("SELECT id, title, date, is_active FROM events WHERE title = ?", (title,))
+            created_event = await cursor.fetchone()
+            
+            if created_event:
+                event_id, event_title, event_date, is_active = created_event
+                logging.info(f"Создано мероприятие: ID={event_id}, Название='{event_title}', Дата='{event_date}', Активно={is_active}")
+            
             await message.answer(
                 f"✅ <b>Мероприятие создано!</b>\n\n"
                 f"<b>Название:</b> {title}\n"
-                f"<b>Дата:</b> <code>{date}</code>\n\n"
-                "⚠️ НЕ ЗАБУДЬТЕ <b>ОТКРЫТЬ РЕГИСТРАЦИЮ</b> на мероприятие через меню администратора."
+                f"<b>Дата:</b> <code>{date}</code>\n"
+                f"<b>Статус:</b> ✅ Регистрация ОТКРЫТА\n\n"
+                "Регистрация автоматически закроется в указанное время."
             )
     except IntegrityError:
         await message.answer(f"❌ Мероприятие с названием <b>'{title}'</b> уже существует. Используйте другое название.")
@@ -479,7 +600,7 @@ async def cmd_get_guests(callback_query: types.CallbackQuery):
         return
     
     await callback_query.answer()
-    report = "📊 <b>Полный отчет по всем регистрациям (включая дубли):</b>\n\n"
+    report = "📊 <b>Полный отчет по всем регистрациям (включая дубли):</b>\n"
     
     try: 
         async with aiosqlite.connect(DATABASE_NAME) as conn:
@@ -488,7 +609,10 @@ async def cmd_get_guests(callback_query: types.CallbackQuery):
             async with conn.execute("SELECT name, age, phone, event_id FROM users") as cursor:
                 rows = await cursor.fetchall()
             
-            # Получаем названия мероприятий
+            async with conn.execute("SELECT COUNT(DISTINCT telegram_id) FROM users") as cursor:
+                            result = await cursor.fetchone()
+                            users_count = result[0] if result else 0
+
             event_titles = {}
             async with conn.execute("SELECT id, title FROM events") as event_cursor:
                  event_titles = {
@@ -499,6 +623,7 @@ async def cmd_get_guests(callback_query: types.CallbackQuery):
             if not rows:
                 report = "✅ В базе данных нет зарегистрированных пользователей."
             else:
+                report += f"В базе данных <b>{users_count}</b> записей о пользователях\n\n"
                 for i, row in enumerate(rows):
                     event_id = row['event_id']
                     event_title = event_titles.get(event_id, f"Мероприятие ID {event_id} (удалено)")
@@ -515,9 +640,13 @@ async def cmd_get_guests(callback_query: types.CallbackQuery):
         report = f"❌ Ошибка при чтении базы данных: <code>{e}</code>" 
         logging.error(f"Ошибка чтения БД в get_guests_list: {e}")
         
-    for chunk in [report[i:i + 4096] for i in range(0, len(report), 4096)]:
-        await callback_query.message.edit_text(chunk)
-
+    chunks = [report[i:i + 4096] for i in range(0, len(report), 4096)]
+    for i, chunk in enumerate(chunks):
+        if i == 0:
+            await callback_query.message.edit_text(chunk)
+        else:
+            await callback_query.message.answer(chunk)
+    
 
 # ------------------------ ADMIN GET GUESTS BY EVENT ----------------------------
 
@@ -574,6 +703,11 @@ async def process_event_selection(callback: types.CallbackQuery, state: FSMConte
                 "SELECT name, age, phone, telegram_id FROM users WHERE event_id = ?", (event_id,)
             ) as cursor:
                 users = await cursor.fetchall()
+            async with conn.execute(
+                "SELECT COUNT(DISTINCT telegram_id) FROM users WHERE event_id = ?", (event_id,)
+            ) as cursor:
+                result = await cursor.fetchone()
+                users_count = result[0] if result else 0
             
         
         if not users:
@@ -583,6 +717,7 @@ async def process_event_selection(callback: types.CallbackQuery, state: FSMConte
             return
             
         report_lines = [f"<b>👥 Список зарегистрированных на мероприятие:</b> <u>{event_title}</u>\n"]
+        report_lines.append(f"Всего на это мероприятие зарегистрировалось {users_count} пользователей.")
         
         for i, (name, age, phone, tg_id) in enumerate(users, 1):
             report_lines.append(
@@ -634,7 +769,7 @@ async def process_telegram_id(message: types.Message, state: FSMContext):
             await conn.execute("INSERT INTO admins (telegram_id) VALUES (?)", (new_admin_id,))
             await conn.commit()
             
-            ADMIN_IDS.append(new_admin_id) # Обновляем список в памяти
+            ADMIN_IDS.append(new_admin_id)
             
             await message.answer(f"✅ Новый администратор с ID <code>{new_admin_id}</code> успешно добавлен!")
     except IntegrityError:
@@ -702,7 +837,7 @@ async def process_delete_admin(callback: types.CallbackQuery):
             await conn.commit()
             
             if deleted_telegram_id and deleted_telegram_id in ADMIN_IDS:
-                ADMIN_IDS.remove(deleted_telegram_id) # Удаляем из списка в памяти
+                ADMIN_IDS.remove(deleted_telegram_id)
                 
     except Exception as e:
         logging.error(f"Произошла ошибка при удалении админа ID {admin_internal_id_to_delete}: {e}")
@@ -715,12 +850,112 @@ async def process_delete_admin(callback: types.CallbackQuery):
 async def ignore_self_delete(callback: types.CallbackQuery):
     await callback.answer("Вы не можете удалить самого себя.", show_alert=True)
 
+#-------------------------- ПРОВЕРКА И ЗАКРЫТИЕ МЕРОПРИЯТИЯ ----------------------------------------
+async def is_registration_open(event_id: int) -> bool:
+    """Проверяет, открыта ли еще регистрация на мероприятие"""
+    try:
+        async with aiosqlite.connect(DATABASE_NAME) as conn:
+            cursor = await conn.execute(
+                "SELECT date, is_active FROM events WHERE id = ?", 
+                (event_id,)
+            )
+            result = await cursor.fetchone()
+            
+            if not result:
+                return False
+                
+            event_time_str, is_active = result
+            
+            if not is_active:
+                return False
+            
+            try:
+                event_time = parser.parse(event_time_str, dayfirst=True)
+                current_time = datetime.datetime.now()
+                
+                if current_time >= event_time:
+                    return False
+                else:
+                    return True
+                    
+            except Exception as e:
+                logging.error(f"Ошибка парсинга времени для события {event_id}: {e}")
+                return is_active == 1
+                
+    except Exception as e:
+        logging.error(f"Ошибка проверки статуса регистрации: {e}")
+        return False
 
+async def check_and_close_expired_events():
+    """Проверяет и автоматически закрывает регистрацию на мероприятия, которые уже начались"""
+    try:
+        async with aiosqlite.connect(DATABASE_NAME) as conn:
+            cursor = await conn.execute("SELECT id, date, is_active FROM events WHERE is_active = 1")
+            events = await cursor.fetchall()
+            
+            current_time = datetime.datetime.now()
+            closed_events = []
+            
+            logging.info(f"=== ПРОВЕРКА МЕРОПРИЯТИЙ ===")
+            logging.info(f"Текущее время: {current_time}")
+            
+            for event_id, event_time_str, is_active in events:
+                try:
+                    event_time = parser.parse(event_time_str, dayfirst=True)
+                    
+                    logging.info(f"Мероприятие {event_id}: введено='{event_time_str}', распарсено={event_time}")
+                    logging.info(f"Сравнение: текущее {current_time} >= мероприятия {event_time} = {current_time >= event_time}")
+                    
+                    if current_time >= event_time:
+                        await conn.execute(
+                            "UPDATE events SET is_active = 0 WHERE id = ?", 
+                            (event_id,)
+                        )
+                        closed_events.append(event_id)
+                        logging.info(f"🚫 ЗАКРЫТО мероприятие {event_id}")
+                    else:
+                        logging.info(f"✅ ОСТАЕТСЯ ОТКРЫТЫМ мероприятие {event_id}")
+                        
+                except Exception as e:
+                    logging.error(f"Ошибка парсинга времени для события {event_id}: {e}")
+            
+            if closed_events:
+                await conn.commit()
+                logging.info(f"Автоматически закрыта регистрация на мероприятия: {closed_events}")
+            else:
+                logging.info("✅ Нет мероприятий для закрытия")
+                
+    except Exception as e:
+        logging.error(f"Ошибка при автоматическом закрытии регистрации: {e}")
+
+
+async def scheduled_event_closer():
+    """Периодическая проверка и закрытие регистрации на начавшиеся мероприятия"""
+    while True:
+        try:
+            await asyncio.sleep(60)
+            await check_and_close_expired_events()
+        except Exception as e:
+            logging.error(f"Ошибка в scheduled_event_closer: {e}")
+            await asyncio.sleep(60)
+
+# ----------------------- ПРОВЕРКА НА ПОДПИСКУ НА КАНАЛ -----------------------------------
+async def is_user_subscribed(user_id: int) -> bool:
+    """Проверяет, подписан ли пользователь на канал"""
+    try:
+        chat_member = await bot.get_chat_member(chat_id=CHANNEL_USERNAME, user_id=user_id)
+        
+        logging.info(f"Проверка подписки: user_id={user_id}, status={chat_member.status}")
+        
+        return chat_member.status in ['member', 'administrator', 'creator']
+        
+    except Exception as e:
+        logging.error(f"Ошибка при проверке подписки пользователя {user_id}: {e}")
+        return True  
 # ------------------------ MAIN ----------------------------
 async def main():
     try:
         async with aiosqlite.connect(DATABASE_NAME) as conn:
-            # Создание таблиц
             await conn.execute(
                 "CREATE TABLE IF NOT EXISTS users "
                 "(id INTEGER PRIMARY KEY AUTOINCREMENT, "
@@ -745,7 +980,6 @@ async def main():
                 "telegram_id INTEGER UNIQUE)"
             )
             
-            # Добавление начального админа из .env
             if ADMIN_IDS and ADMIN_IDS[0]:
                 try:
                     await conn.execute("INSERT INTO admins (telegram_id) VALUES (?)", (ADMIN_IDS[0],))
@@ -761,7 +995,7 @@ async def main():
             )
             admins_list = await curr.fetchall()
                 
-            ADMIN_IDS.clear() # Очищаем список, чтобы использовать только данные из БД
+            ADMIN_IDS.clear() 
 
             for row in admins_list:
                 ADMIN_IDS.append(row[0]) 
@@ -770,7 +1004,8 @@ async def main():
             await conn.commit()
             
         logging.info("✅ БД подключена и таблицы проверены.")
-        
+        # asyncio.create_task(scheduled_event_closer())
+
     except Exception as e:
         logging.error(f"❌ БД не подключена. Ошибка: {e}")
         return
@@ -785,7 +1020,7 @@ async def main():
         logging.info("✅ Меню команд успешно установлено.")
     except Exception as e:
         logging.error(f"❌ Ошибка при установке меню команд: {e}")
-
+    asyncio.create_task(scheduled_event_closer())
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
 
